@@ -303,7 +303,7 @@ def run_followup(judge: dict, session_dir: str, cwd: str, *, timeout: int, pi_bi
     while True:
         tries += 1
         try:
-            r = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, timeout=timeout, env=env)
+            r = subprocess.run(cmd, cwd=cwd, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=timeout, env=env)
             stdout = r.stdout
             out = parse_followup(stdout)
             if r.returncode != 0 and out["choice"] is None:
@@ -368,7 +368,7 @@ def run(code: str, judge: dict, *, source: str = "code.c",
         if env_extra:
             env.update(env_extra)
         try:
-            r = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, timeout=timeout, env=env)
+            r = subprocess.run(cmd, cwd=cwd, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=timeout, env=env)
             rc, stderr = r.returncode, r.stderr
             stdout = r.stdout
             if rc != 0:
