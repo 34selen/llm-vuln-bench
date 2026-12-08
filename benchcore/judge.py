@@ -213,6 +213,29 @@ def mock_verdict(seed: str, cwe: str, function: str) -> dict:
     return parse_json_stream("\n".join(json.dumps(e) for e in events))
 
 
+# z.ai rate/usage limits.  These are not answers from the model: the request was
+# refused before it reached the model, so waiting them out must not use up a retry.
+# 1302 = rate limit, 1308 = 5-hour usage limit.  1310 (weekly) and 1113 (balance)
+# do not clear within a run, so they are labelled but not waited on.
+QUOTA_WAIT_CODES = {"1302", "1308"}
+QUOTA_STOP_CODES = {"1310", "1113"}
+_QUOTA_RE = re.compile(r'429\D{0,20}?"?code"?\s*:\s*"?(\d{4})')
+
+
+def quota_code(error) -> str | None:
+    if not isinstance(error, str):
+        return None
+    m = _QUOTA_RE.search(error)
+    return m.group(1) if m else None
+
+
+def quota_wait_limits() -> tuple[float, float]:
+    """(seconds between checks, total seconds one evaluation may wait)."""
+    step = float(os.environ.get("BENCH_QUOTA_WAIT_STEP") or 300)
+    total = float(os.environ.get("BENCH_QUOTA_WAIT_MAX") or 6 * 3600)
+    return step, total
+
+
 def render_prompt(code: str, source: str) -> str:
     """Fill metadata before code so placeholders in the source stay literal."""
     return USER_TPL.read_text().replace("{source}", source).replace("{code}", code)
@@ -233,7 +256,11 @@ def run(code: str, judge: dict, *, source: str = "code.c",
     cmd = build_pi_cmd(judge, prompt, pi_bin, extra_args)
     parsed, rc, stderr = None, None, ""
     attempt_usages = []
-    for attempt in range(retries + 1):
+    quota_step, quota_max = quota_wait_limits()
+    quota_waited = 0.0
+    attempt = -1
+    while True:
+        attempt += 1
         stdout = ""
         execution_error = None
         execution_type = None
@@ -258,9 +285,11 @@ def run(code: str, judge: dict, *, source: str = "code.c",
         parsed = parse_json_stream(stdout)
         # Failed attempts are billed too, so usage covers every attempt of this evaluation.
         attempt_usages.append(parsed["usage"])
-        parsed.update(usage=sum_usage(attempt_usages), attempts=attempt + 1)
+        calls = len(attempt_usages)
+        parsed.update(usage=sum_usage(attempt_usages), attempts=attempt + 1, calls=calls,
+                      quota_waited=quota_waited)
         if raw_path:
-            attempt_path = raw_path if attempt == 0 else raw_path.with_name(f"{raw_path.stem}.attempt{attempt + 1}{raw_path.suffix}")
+            attempt_path = raw_path if calls == 1 else raw_path.with_name(f"{raw_path.stem}.attempt{calls}{raw_path.suffix}")
             attempt_path.write_text(stdout)
         verdict = parsed["verdict"]
         if execution_error:
@@ -268,13 +297,23 @@ def run(code: str, judge: dict, *, source: str = "code.c",
         elif parsed["verdict_error"] and parsed["tool_calls"]:
             parsed.update(error=parsed["verdict_error"], error_type="parse")
         elif parsed["error"]:
-            parsed["error_type"] = "response"
+            parsed["error_type"] = "quota" if quota_code(parsed["error"]) else "response"
         elif verdict["vulnerable"] is None:
             parsed.update(error=parsed["verdict_error"], error_type="parse")
         else:
             parsed["error_type"] = None
         if not parsed["error"] or execution_type == "execution":
             break
-        if attempt < retries:
-            time.sleep(2 * (attempt + 1))
+        code = quota_code(parsed["error"]) if parsed["error_type"] == "quota" else None
+        if code in QUOTA_STOP_CODES:
+            break
+        if code in QUOTA_WAIT_CODES and quota_waited + quota_step <= quota_max:
+            # Refused before the model saw it: wait, and do not count it as a retry.
+            attempt -= 1
+            time.sleep(quota_step)
+            quota_waited += quota_step
+            continue
+        if attempt >= retries:
+            break
+        time.sleep(2 * (attempt + 1))
     return {"parsed": parsed, "verdict": empty_verdict() if parsed["error"] else verdict, "rc": rc, "stderr": stderr}
