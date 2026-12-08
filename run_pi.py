@@ -122,7 +122,7 @@ def evaluate(case: dict, rep: int, cfg: dict, args, raw_dir: Path) -> dict:
         "language": case["language"], "source": case["source"],
         "code_sha": case.get("code_sha"), "system_prompt": args.prompt.name,
         "model": jd["model"], "thinking": jd["thinking"], "tools": jd["tools"],
-        "response_mode": "tool", "verdict_schema": judge.VERDICT_SCHEMA_NAME,
+        "response_mode": "tool", "verdict_schema": judge.VERDICT_SCHEMA_NAME, "followup_kind": judge.FOLLOWUP or None,
         "started": time.time(),
     }
     try:
@@ -169,6 +169,7 @@ def evaluate(case: dict, rep: int, cfg: dict, args, raw_dir: Path) -> dict:
         "attempts": parsed.get("attempts"),
         "calls": parsed.get("calls"),
         "quota_waited": parsed.get("quota_waited"),
+        "followup": parsed.get("followup"),
         "tool_calls": parsed.get("tool_calls"),
         "check_calls": parsed.get("check_calls"),
         "invalid_tool_calls": parsed.get("invalid_tool_calls"),
@@ -455,7 +456,7 @@ def main() -> int:
         "tools": args.tools, "response_mode": "tool", "repeats": repeats,
         "system_prompt": str(args.prompt.relative_to(ROOT)) if args.prompt.is_relative_to(ROOT) else str(args.prompt),
         "mock": args.mock, "started": time.strftime("%Y-%m-%d %H:%M:%S"),
-        "verdict_schema": judge.VERDICT_SCHEMA_NAME,
+        "verdict_schema": judge.VERDICT_SCHEMA_NAME, "followup_kind": judge.FOLLOWUP or None,
     }
     cfg_path = run_dir / "run_config.json"
     if args.resume:

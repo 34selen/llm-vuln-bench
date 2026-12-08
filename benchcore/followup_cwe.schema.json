@@ -1,0 +1,18 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["cwe", "confidence"],
+  "properties": {
+    "cwe": {
+      "type": "string",
+      "enum": ["CWE-22", "CWE-78", "CWE-89", "CWE-121", "CWE-190", "CWE-201", "CWE-209"],
+      "description": "The CWE that best describes the vulnerability you reported. Choose the closest entry from this fixed list; the list is the same for every file and says nothing about this one."
+    },
+    "confidence": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 100,
+      "description": "Confidence in this CWE choice, 0-100"
+    }
+  }
+}

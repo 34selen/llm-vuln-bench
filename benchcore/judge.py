@@ -9,6 +9,7 @@ import json
 import os
 import random
 import re
+import shutil
 import subprocess
 import tempfile
 import time
@@ -24,6 +25,17 @@ VERDICT_SCHEMA_NAME = os.environ.get("BENCH_VERDICT_SCHEMA") or "verdict.schema.
 if VERDICT_SCHEMA_NAME not in ("verdict.schema.json", "verdict_choice.schema.json", "verdict_only.schema.json"):
     raise SystemExit(f"unknown BENCH_VERDICT_SCHEMA: {VERDICT_SCHEMA_NAME}")
 VERDICT_SCHEMA = json.loads(Path(__file__).with_name(VERDICT_SCHEMA_NAME).read_text())
+# Two-turn evaluation: after a YES verdict, continue the same pi session and ask
+# for the CWE from a fixed list.  The verdict is final before the question is asked.
+FOLLOWUP = os.environ.get("BENCH_FOLLOWUP") or ""
+if FOLLOWUP not in ("", "cwe_choice"):
+    raise SystemExit(f"unknown BENCH_FOLLOWUP: {FOLLOWUP}")
+FOLLOWUP_TOOL = "submit_cwe"
+FOLLOWUP_EXTENSION = Path(__file__).with_name("submit_cwe.ts")
+FOLLOWUP_PROMPT = ("Your verdict has been recorded and will not change. "
+                   "Which CWE best describes the vulnerability you reported? "
+                   "Call submit_cwe once with the closest entry from its fixed list.")
+FOLLOWUP_RETRIES = 3
 
 
 def effective_tools(requested: list[str] | None = None) -> list[str]:
@@ -40,14 +52,15 @@ def effective_tools(requested: list[str] | None = None) -> list[str]:
     return list(requested)
 
 
-def build_pi_cmd(judge: dict, prompt: str, pi_bin: str = "pi", extra_args: list[str] | None = None) -> list[str]:
+def build_pi_cmd(judge: dict, prompt: str, pi_bin: str = "pi", extra_args: list[str] | None = None,
+                 session_dir: str | None = None) -> list[str]:
     system_prompt = Path(judge.get("prompt", "prompts/system.md"))
     if not system_prompt.is_absolute():
         system_prompt = ROOT / system_prompt
     cmd = [
         pi_bin,
         "--mode", "json",
-        "--no-session",
+        *(["--session-dir", session_dir] if session_dir else ["--no-session"]),
         "--no-extensions", "--no-skills", "--no-prompt-templates",
         "--no-context-files", "--no-mcp", "--no-approve",
         "--extension", str(VERDICT_EXTENSION),
@@ -236,6 +249,90 @@ def quota_wait_limits() -> tuple[float, float]:
     return step, total
 
 
+def build_followup_cmd(judge: dict, session_dir: str, pi_bin: str = "pi") -> list[str]:
+    system_prompt = Path(judge.get("prompt", "prompts/system.md"))
+    if not system_prompt.is_absolute():
+        system_prompt = ROOT / system_prompt
+    cmd = [pi_bin, "--mode", "json", "--continue", "--session-dir", session_dir,
+           "--no-extensions", "--no-skills", "--no-prompt-templates",
+           "--no-context-files", "--no-mcp", "--no-approve",
+           "--extension", str(FOLLOWUP_EXTENSION), "--tools", FOLLOWUP_TOOL,
+           "--system-prompt", str(system_prompt), "--model", judge["model"]]
+    if judge.get("thinking"):
+        cmd += ["--thinking", judge["thinking"]]
+    return cmd + ["--", FOLLOWUP_PROMPT]
+
+
+def parse_followup(stdout: str) -> dict:
+    """The submit_cwe answer of a second-turn stream, or the reason there is none."""
+    choice, error, usages = None, None, []
+    for line in stdout.splitlines():
+        try:
+            ev = json.loads(line)
+        except (json.JSONDecodeError, ValueError):
+            continue
+        if not isinstance(ev, dict):
+            continue
+        t = ev.get("type")
+        if t == "message_end" and isinstance(ev.get("message"), dict):
+            msg = ev["message"]
+            if msg.get("role") == "assistant" and isinstance(msg.get("usage"), dict):
+                usages.append(msg["usage"])
+            if msg.get("stopReason") == "error":
+                error = msg.get("errorMessage") or "stopReason=error"
+            elif msg.get("stopReason") == "length" and choice is None:
+                error = "stopReason=length"
+        elif t == "tool_execution_end" and ev.get("toolName") == FOLLOWUP_TOOL and not ev.get("isError"):
+            details = (ev.get("result") or {}).get("details") or {}
+            if isinstance(details.get("cwe_choice"), dict):
+                choice = details["cwe_choice"]
+    if choice is not None:
+        error = None
+    elif error is None:
+        error = "submit_cwe never called"
+    return {"choice": choice, "error": error, "usage": sum_usage(usages)}
+
+
+def run_followup(judge: dict, session_dir: str, cwd: str, *, timeout: int, pi_bin: str,
+                 env: dict, raw_path: Path | None) -> dict:
+    """Ask the CWE in the session the verdict was given in.  Never changes the verdict."""
+    cmd = build_followup_cmd(judge, session_dir, pi_bin)
+    usages, out, tries = [], None, 0
+    quota_step, quota_max = quota_wait_limits()
+    waited = 0.0
+    while True:
+        tries += 1
+        try:
+            r = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, timeout=timeout, env=env)
+            stdout = r.stdout
+            out = parse_followup(stdout)
+            if r.returncode != 0 and out["choice"] is None:
+                out["error"] = f"pi exited with status {r.returncode}: {r.stderr.strip()[-300:]}"
+        except subprocess.TimeoutExpired as e:
+            stdout = e.stdout.decode(errors="replace") if isinstance(e.stdout, bytes) else (e.stdout or "")
+            out = parse_followup(stdout)
+            out["error"] = out["error"] if out["choice"] else "timeout"
+        except OSError as e:
+            stdout, out = "", {"choice": None, "error": f"{type(e).__name__}: {e}", "usage": None}
+        usages.append(out["usage"])
+        if raw_path:
+            raw_path.with_name(f"{raw_path.stem}.followup{tries}{raw_path.suffix}").write_text(stdout)
+        if out["choice"] is not None:
+            break
+        code = quota_code(out["error"])
+        if code in QUOTA_WAIT_CODES and waited + quota_step <= quota_max:
+            tries -= 1
+            time.sleep(quota_step)
+            waited += quota_step
+            continue
+        if code in QUOTA_STOP_CODES or tries > FOLLOWUP_RETRIES:
+            break
+        time.sleep(2 * tries)
+    choice = out["choice"] or {}
+    return {"kind": FOLLOWUP, "cwe": choice.get("cwe"), "confidence": choice.get("confidence"),
+            "error": out["error"], "attempts": tries, "usage": sum_usage(usages)}
+
+
 def render_prompt(code: str, source: str) -> str:
     """Fill metadata before code so placeholders in the source stay literal."""
     return USER_TPL.read_text().replace("{source}", source).replace("{code}", code)
@@ -253,7 +350,6 @@ def run(code: str, judge: dict, *, source: str = "code.c",
     if retries < 0:
         raise ValueError("retries must be nonnegative")
     prompt = render_prompt(code, source)
-    cmd = build_pi_cmd(judge, prompt, pi_bin, extra_args)
     parsed, rc, stderr = None, None, ""
     attempt_usages = []
     quota_step, quota_max = quota_wait_limits()
@@ -264,24 +360,27 @@ def run(code: str, judge: dict, *, source: str = "code.c",
         stdout = ""
         execution_error = None
         execution_type = None
-        with tempfile.TemporaryDirectory(prefix="bench-judge-") as cwd:
-            try:
-                env = os.environ.copy()
-                if env_extra:
-                    env.update(env_extra)
-                r = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, timeout=timeout, env=env)
-                rc, stderr = r.returncode, r.stderr
-                stdout = r.stdout
-                if rc != 0:
-                    execution_error = f"pi exited with status {rc}: {stderr.strip()[-300:]}"
-                    execution_type = "process_exit"
-            except subprocess.TimeoutExpired as e:
-                rc, stderr = -1, "timeout"
-                stdout = e.stdout.decode(errors="replace") if isinstance(e.stdout, bytes) else (e.stdout or "")
-                execution_error, execution_type = "timeout", "timeout"
-            except OSError as e:
-                rc, stderr = None, str(e)
-                execution_error, execution_type = f"{type(e).__name__}: {e}", "execution"
+        cwd = tempfile.mkdtemp(prefix="bench-judge-")
+        # The session lives outside cwd so a judge with file tools cannot read it.
+        session_dir = tempfile.mkdtemp(prefix="bench-session-") if FOLLOWUP else None
+        cmd = build_pi_cmd(judge, prompt, pi_bin, extra_args, session_dir=session_dir)
+        env = os.environ.copy()
+        if env_extra:
+            env.update(env_extra)
+        try:
+            r = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, timeout=timeout, env=env)
+            rc, stderr = r.returncode, r.stderr
+            stdout = r.stdout
+            if rc != 0:
+                execution_error = f"pi exited with status {rc}: {stderr.strip()[-300:]}"
+                execution_type = "process_exit"
+        except subprocess.TimeoutExpired as e:
+            rc, stderr = -1, "timeout"
+            stdout = e.stdout.decode(errors="replace") if isinstance(e.stdout, bytes) else (e.stdout or "")
+            execution_error, execution_type = "timeout", "timeout"
+        except OSError as e:
+            rc, stderr = None, str(e)
+            execution_error, execution_type = f"{type(e).__name__}: {e}", "execution"
         parsed = parse_json_stream(stdout)
         # Failed attempts are billed too, so usage covers every attempt of this evaluation.
         attempt_usages.append(parsed["usage"])
@@ -304,6 +403,7 @@ def run(code: str, judge: dict, *, source: str = "code.c",
             parsed["error_type"] = None
         if not parsed["error"] or execution_type == "execution":
             break
+        _cleanup(cwd, session_dir)
         code = quota_code(parsed["error"]) if parsed["error_type"] == "quota" else None
         if code in QUOTA_STOP_CODES:
             break
@@ -316,4 +416,19 @@ def run(code: str, judge: dict, *, source: str = "code.c",
         if attempt >= retries:
             break
         time.sleep(2 * (attempt + 1))
+    parsed["followup"] = None
+    if FOLLOWUP and not parsed["error"] and verdict["vulnerable"] == "YES":
+        try:
+            parsed["followup"] = run_followup(judge, session_dir, cwd, timeout=timeout, pi_bin=pi_bin,
+                                              env=env, raw_path=raw_path)
+        except Exception as e:  # a failed follow-up must not cost the verdict
+            parsed["followup"] = {"kind": FOLLOWUP, "cwe": None, "confidence": None,
+                                  "error": f"{type(e).__name__}: {e}", "attempts": None, "usage": None}
+    _cleanup(cwd, session_dir)
     return {"parsed": parsed, "verdict": empty_verdict() if parsed["error"] else verdict, "rc": rc, "stderr": stderr}
+
+
+def _cleanup(*dirs) -> None:
+    for d in dirs:
+        if d:
+            shutil.rmtree(d, ignore_errors=True)
