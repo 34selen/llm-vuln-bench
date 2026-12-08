@@ -167,6 +167,8 @@ def evaluate(case: dict, rep: int, cfg: dict, args, raw_dir: Path) -> dict:
         "error_type": parsed.get("error_type"),
         "usage": parsed.get("usage"),
         "attempts": parsed.get("attempts"),
+        "calls": parsed.get("calls"),
+        "quota_waited": parsed.get("quota_waited"),
         "tool_calls": parsed.get("tool_calls"),
         "check_calls": parsed.get("check_calls"),
         "invalid_tool_calls": parsed.get("invalid_tool_calls"),
