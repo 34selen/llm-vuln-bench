@@ -93,6 +93,21 @@ class ResumeTest(unittest.TestCase):
 
     # --- the pairs that must not be re-run ---------------------------------
 
+    def test_a_quota_refused_pair_is_evaluated_on_resume(self):
+        self.run_main("--limit", "1")
+        done = self.pairs()[0]
+        refused = sorted(self.all_pairs - {done})[0]
+        with (self.run_dir / "records.jsonl").open("a") as fh:
+            fh.write(json.dumps({"case_id": refused[0], "repeat": refused[1],
+                                 "error": '429: {"code":"1310"}', "error_type": "quota",
+                                 "pred_vulnerable": None}) + "\n")
+
+        self.assertEqual(self.run_main("--resume"), 0)
+        pairs = self.pairs()
+        self.assertEqual(pairs.count(refused), 2, "the refusal stays recorded and the pair runs once more")
+        later = [r for r in self.records() if (r["case_id"], r["repeat"]) == refused][-1]
+        self.assertNotEqual(later.get("error_type"), "quota")
+
     def test_an_errored_pair_is_not_re_evaluated(self):
         self.run_main("--limit", "1")
         done = self.pairs()[0]

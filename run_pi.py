@@ -298,6 +298,10 @@ def recorded_pairs(rec_path: Path) -> set[tuple[str, int]]:
         case_id, rep_i = rec.get("case_id"), rec.get("repeat")
         if not isinstance(case_id, str) or not isinstance(rep_i, int):
             raise ValueError(f"{rec_path} line {n} has no case_id/repeat to resume from")
+        if rec.get("error_type") == "quota":
+            # Refused by a usage limit before the model saw the question: not an
+            # evaluation, so running it again is not a retry an uninterrupted run lacks.
+            continue
         done.add((case_id, rep_i))
     return done
 
