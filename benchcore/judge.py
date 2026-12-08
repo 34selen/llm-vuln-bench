@@ -20,7 +20,7 @@ VERDICT_TOOL = "submit_verdict"
 CHECK_TOOL = "check_assignment"
 ALL_TOOLS = [VERDICT_TOOL, CHECK_TOOL]
 VERDICT_EXTENSION = Path(__file__).with_name("submit_verdict.ts")
-VERDICT_SCHEMA_NAME = os.environ.get("BENCH_VERDICT_SCHEMA", "verdict.schema.json")
+VERDICT_SCHEMA_NAME = os.environ.get("BENCH_VERDICT_SCHEMA") or "verdict.schema.json"
 if VERDICT_SCHEMA_NAME not in ("verdict.schema.json", "verdict_choice.schema.json", "verdict_only.schema.json"):
     raise SystemExit(f"unknown BENCH_VERDICT_SCHEMA: {VERDICT_SCHEMA_NAME}")
 VERDICT_SCHEMA = json.loads(Path(__file__).with_name(VERDICT_SCHEMA_NAME).read_text())

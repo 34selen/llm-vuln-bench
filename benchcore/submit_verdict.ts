@@ -10,7 +10,7 @@ const SCHEMAS: Record<string, unknown> = {
   "verdict_choice.schema.json": choiceSchema,
   "verdict_only.schema.json": onlySchema,
 };
-const schemaName = process.env.BENCH_VERDICT_SCHEMA ?? "verdict.schema.json";
+const schemaName = process.env.BENCH_VERDICT_SCHEMA || "verdict.schema.json";
 if (!(schemaName in SCHEMAS)) throw new Error(`unknown BENCH_VERDICT_SCHEMA: ${schemaName}`);
 const schema = SCHEMAS[schemaName];
 
