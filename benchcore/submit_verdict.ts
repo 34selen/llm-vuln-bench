@@ -1,6 +1,18 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import type { TSchema } from "typebox";
-import schema from "./verdict.schema.json";
+import freeSchema from "./verdict.schema.json";
+import choiceSchema from "./verdict_choice.schema.json";
+import onlySchema from "./verdict_only.schema.json";
+
+// BENCH_VERDICT_SCHEMA 는 judge.py 와 같은 값을 본다. 없으면 지금 동작과 같다.
+const SCHEMAS: Record<string, unknown> = {
+  "verdict.schema.json": freeSchema,
+  "verdict_choice.schema.json": choiceSchema,
+  "verdict_only.schema.json": onlySchema,
+};
+const schemaName = process.env.BENCH_VERDICT_SCHEMA ?? "verdict.schema.json";
+if (!(schemaName in SCHEMAS)) throw new Error(`unknown BENCH_VERDICT_SCHEMA: ${schemaName}`);
+const schema = SCHEMAS[schemaName];
 
 const MAX_INVALID = 3;
 
