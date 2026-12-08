@@ -91,7 +91,7 @@ def validate_verdict(value) -> dict:
         elif item < rule.get("minimum", item) or item > rule.get("maximum", item):
             raise ValueError(f"out-of-range submit_verdict.{name}")
     value = {**dict.fromkeys(properties), **value}
-    return {**value, **{k: int(value[k]) for k in ("line", "confidence") if value[k] is not None}, "parse": "tool"}
+    return {**value, **{k: int(value[k]) for k in ("line", "confidence") if value.get(k) is not None}, "parse": "tool"}
 
 
 def sum_usage(usages: list[dict | None]) -> dict | None:
