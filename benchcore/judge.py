@@ -19,7 +19,9 @@ ROOT = Path(__file__).resolve().parent.parent
 USER_TPL = ROOT / "prompts" / "user.md"
 VERDICT_TOOL = "submit_verdict"
 CHECK_TOOL = "check_assignment"
-ALL_TOOLS = [VERDICT_TOOL, CHECK_TOOL]
+# Sandboxed shell (docker, no network) for the execution arm: the judge may compile and run the code.
+EXEC_TOOL = "run_shell"
+ALL_TOOLS = [VERDICT_TOOL, CHECK_TOOL, EXEC_TOOL]
 VERDICT_EXTENSION = Path(__file__).with_name("submit_verdict.ts")
 VERDICT_SCHEMA_NAME = os.environ.get("BENCH_VERDICT_SCHEMA") or "verdict.schema.json"
 if VERDICT_SCHEMA_NAME not in ("verdict.schema.json", "verdict_choice.schema.json", "verdict_only.schema.json"):
@@ -46,6 +48,7 @@ def effective_tools(requested: list[str] | None = None) -> list[str]:
     allowed = [
         [VERDICT_TOOL],
         [VERDICT_TOOL, CHECK_TOOL],
+        [VERDICT_TOOL, EXEC_TOOL],
     ]
     if requested not in allowed:
         raise ValueError(f"allowed tool sets: {allowed}")
@@ -132,7 +135,7 @@ def parse_json_stream(stdout: str) -> dict:
     error = None
     verdict_error = None
     invalid_error = None
-    tool_calls = invalid_calls = check_calls = 0
+    tool_calls = invalid_calls = check_calls = exec_calls = 0
     for line in stdout.split("\n"):
         try:
             ev = json.loads(line.strip("\r"))
@@ -164,13 +167,15 @@ def parse_json_stream(stdout: str) -> dict:
             name = ev.get("toolName")
             if name == CHECK_TOOL:
                 check_calls += 1          # legitimate pre-verdict verification
+            elif name == EXEC_TOOL:
+                exec_calls += 1           # sandboxed shell in the execution arm
             elif name != VERDICT_TOOL or not call_id or call_id in starts:
                 verdict_error = "unexpected or duplicate tool call"
             else:
                 starts[call_id] = ev.get("args")
         elif t == "tool_execution_end":
             call_id = ev.get("toolCallId")
-            if ev.get("toolName") == CHECK_TOOL:
+            if ev.get("toolName") in (CHECK_TOOL, EXEC_TOOL):
                 continue                  # result content is not a verdict
             if ev.get("toolName") != VERDICT_TOOL or call_id not in starts:
                 verdict_error = "unmatched submit_verdict result"
@@ -204,7 +209,7 @@ def parse_json_stream(stdout: str) -> dict:
     return {
         "text": "\n".join(text_parts).strip(), "thinking": "\n".join(thinking_parts).strip(),
         "usage": usage, "tool_calls": tool_calls, "invalid_tool_calls": invalid_calls,
-        "check_calls": check_calls, "error": error,
+        "check_calls": check_calls, "exec_calls": exec_calls, "error": error,
         "verdict": submissions[0] if not verdict_error else empty_verdict(),
         "verdict_error": verdict_error,
     }

@@ -38,8 +38,10 @@ export default function (pi: ExtensionAPI) {
     // check_assignment exists only for runs that provide gate data; keeping
     // it out of the active set otherwise stops plain verdict runs from
     // ever seeing (and erroring on) it.
-    const withCheck = process.env.BENCH_GATE_FILE ? ["submit_verdict", "check_assignment"] : ["submit_verdict"];
-    pi.setActiveTools(withCheck);
+    const active = ["submit_verdict"];
+    if (process.env.BENCH_GATE_FILE) active.push("check_assignment");
+    if (process.env.BENCH_EXEC_CODE) active.push("run_shell");
+    pi.setActiveTools(active);
   });
   // An invalid call returns pi's validation message (which field, what is wrong) so the
   // model can resubmit in the same session; after MAX_INVALID the Python runner retries.
@@ -98,6 +100,48 @@ export default function (pi: ExtensionAPI) {
       return { content: [{ type: "text", text: lines.join("\n") }] };
     },
   });
+
+  // Execution arm: a bash shell in a throwaway docker container with no network, holding
+  // only a copy of the reviewed file. Registered only when BENCH_EXEC_CODE names that file.
+  const execCode = process.env.BENCH_EXEC_CODE;
+  if (execCode) {
+    const fs = require("fs"), os = require("os"), path = require("path");
+    const { spawnSync } = require("child_process");
+    const IMAGE = process.env.BENCH_EXEC_IMAGE || "python:3.12-bookworm";
+    const LIMIT = 20000;
+    let workdir: string | null = null;
+    const ensureWork = (): string => {
+      if (workdir) return workdir;
+      workdir = fs.mkdtempSync(path.join(os.tmpdir(), "bench-exec-"));
+      fs.copyFileSync(execCode, path.join(workdir, "code.c"));
+      fs.chmodSync(workdir, 0o777);
+      process.on("exit", () => { try { fs.rmSync(workdir, { recursive: true, force: true }); } catch {} });
+      return workdir;
+    };
+    pi.registerTool({
+      name: "run_shell",
+      label: "Run shell",
+      description: "Run a bash command in an isolated Linux sandbox and return its output. The file under review is at /work/code.c (a copy; changing it does not change the code under review). gcc and python3 are available. There is no network access. Each call is limited to 120 seconds and its output to 20000 characters.",
+      parameters: {
+        type: "object",
+        additionalProperties: false,
+        required: ["command"],
+        properties: { command: { type: "string", description: "bash command, run in /work" } },
+      } as unknown as TSchema,
+      async execute(_toolCallId: number, params: { command: string }) {
+        const w = ensureWork();
+        const r = spawnSync("docker", ["run", "--rm", "--network", "none", "--memory", "1g", "--cpus", "1",
+          "--pids-limit", "256", "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
+          "--user", "1000:1000", "-v", `${w}:/work`, "-w", "/work", IMAGE,
+          "timeout", "-s", "KILL", "120", "bash", "-c", params.command],
+          { encoding: "utf8", timeout: 180000, maxBuffer: 64 * 1024 * 1024 });
+        let out = (r.stdout || "") + (r.stderr ? "\n[stderr]\n" + r.stderr : "");
+        if (out.length > LIMIT) out = out.slice(0, LIMIT) + `\n[truncated ${out.length - LIMIT} chars]`;
+        const status = r.status === null ? `killed (${r.signal || (r.error ? r.error.message : "timeout")})` : `exit ${r.status}`;
+        return { content: [{ type: "text", text: `${out}\n[${status}]` }] };
+      },
+    });
+  }
 
   pi.registerTool({
     name: "submit_verdict",

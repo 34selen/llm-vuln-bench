@@ -142,6 +142,9 @@ def evaluate(case: dict, rep: int, cfg: dict, args, raw_dir: Path) -> dict:
             gpath = Path(os.environ[CHECK_ENV]) / f"{case['id']}.json"
             gates_mod.write_gate_file(code, gpath)
             env_extra = {"BENCH_GATE_FILE": str(gpath)}
+        if judge.EXEC_TOOL in jd["tools"]:
+            # the execution arm: the sandboxed shell gets a copy of this case's source at /work/code.c
+            env_extra = {**(env_extra or {}), "BENCH_EXEC_CODE": str((Path(args.cases) / case["id"] / case["source"]).resolve())}
         if args.mock:
             parsed = judge.mock_verdict(f"{case['id']}/{rep}", case["cwe"], case["function"])
             rc, stderr = 0, ""
@@ -172,6 +175,7 @@ def evaluate(case: dict, rep: int, cfg: dict, args, raw_dir: Path) -> dict:
         "followup": parsed.get("followup"),
         "tool_calls": parsed.get("tool_calls"),
         "check_calls": parsed.get("check_calls"),
+        "exec_calls": parsed.get("exec_calls"),
         "invalid_tool_calls": parsed.get("invalid_tool_calls"),
         "tool_arguments": {k: verdict[k] for k in judge.VERDICT_SCHEMA["properties"]} if verdict["vulnerable"] else None,
         "response_text": parsed.get("text"),
